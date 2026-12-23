@@ -10,7 +10,7 @@ from typing import Any
 
 import anthropic
 
-from reporter.report import run_report
+from reporter.report import ReportRequest, run_report
 
 
 def approve_in_terminal(call: Any) -> bool:
@@ -37,16 +37,15 @@ def main(argv: list[str] | None = None) -> int:
     if not args.export.is_file():
         parser.error(f"no such file: {args.export}")
 
-    saved = run_report(
-        anthropic.Anthropic(),
+    request = ReportRequest(
         agent_id=os.environ["AGENT_ID"],
         environment_id=os.environ["ENVIRONMENT_ID"],
         export_path=args.export,
         out_dir=args.out,
         period=args.period,
         budget_cents=args.budget_usd * 100,
-        approve=approve_in_terminal,
     )
+    saved = run_report(anthropic.Anthropic(), request, approve=approve_in_terminal)
     print("\n".join(str(path) for path in saved))
     return 0
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,18 @@ RUBRIC = """# معايير تقرير المحادثات (مبدئية، قاب�
 """
 
 
+@dataclass(frozen=True)
+class ReportRequest:
+    """What one report run needs: the stored agent and environment, the export and the limits."""
+
+    agent_id: str
+    environment_id: str
+    export_path: Path
+    out_dir: Path
+    period: str
+    budget_cents: int
+
+
 def outcome_event(export_name: str, period: str) -> dict[str, Any]:
     """Build the user.define_outcome event that starts the report."""
     return {
@@ -51,83 +64,77 @@ def turn_over(event: Any) -> bool:
 
 def run_report(
     client: Any,
-    *,
-    agent_id: str,
-    environment_id: str,
-    export_path: Path,
-    out_dir: Path,
-    period: str,
-    budget_cents: int,
+    request: ReportRequest,
     approve: Callable[[Any], bool],
     log: Callable[[str], None] = print,
     wait: Callable[[float], None] = time.sleep,
 ) -> list[Path]:
     """Upload the chat export, run the report session to its end and save the files it wrote."""
-    with export_path.open("rb") as export:
+    with request.export_path.open("rb") as export:
         uploaded = client.beta.files.upload(file=export)
     session = client.beta.sessions.create(
-        agent=agent_id,
-        environment_id=environment_id,
+        agent=request.agent_id,
+        environment_id=request.environment_id,
         async_tools={"type": "enabled"},
-        title=f"WhatsApp report: {period}",
-        resources=[{"type": "file", "file_id": uploaded.id, "mount_path": f"{INPUT_DIR}/{export_path.name}"}],
-        budget={"type": "limit", "max_list_cost": {"amount": str(budget_cents), "currency": "USD"}},
+        title=f"WhatsApp report: {request.period}",
+        resources=[{"type": "file", "file_id": uploaded.id, "mount_path": f"{INPUT_DIR}/{request.export_path.name}"}],
+        budget={"type": "limit", "max_list_cost": {"amount": str(request.budget_cents), "currency": "USD"}},
     )
     log(f"Session: {CONSOLE_URL.format(session_id=session.id)}")
 
-    seen: set[str] = set()
+    follower = _Follower(client, session.id, approve, log)
     kicked_off = False
     while True:
         with client.beta.sessions.events.stream(session.id) as stream:
             if not kicked_off:
-                client.beta.sessions.events.send(session.id, events=[outcome_event(export_path.name, period)])
+                kickoff = outcome_event(request.export_path.name, request.period)
+                client.beta.sessions.events.send(session.id, events=[kickoff])
                 kicked_off = True
             history = [past for past in client.beta.sessions.events.list(session.id) if past.processed_at]
-            if _follow(client, session.id, chain(history, stream), seen, approve, log):
+            if follower.follow(chain(history, stream)):
                 break
         log("Stream ended before the report was done, reconnecting")
         wait(1)
-    return _save_outputs(client, session.id, out_dir / session.id, log, wait)
+    return _save_outputs(client, session.id, request.out_dir / session.id, log, wait)
 
 
-def _follow(
-    client: Any,
-    session_id: str,
-    events: Iterable[Any],
-    seen: set[str],
-    approve: Callable[[Any], bool],
-    log: Callable[[str], None],
-) -> bool:
-    """Handle each event once (history and stream overlap) and return True when the turn is over."""
-    for event in events:
-        if event.id not in seen:
-            seen.add(event.id)
-            _handle(client, session_id, event, approve, log)
-            if turn_over(event):
-                return True
-    return False
+@dataclass
+class _Follower:
+    """Reads one session's events, each once, answering paused tool calls and logging progress."""
 
+    client: Any
+    session_id: str
+    approve: Callable[[Any], bool]
+    log: Callable[[str], None]
+    seen: set[str] = field(default_factory=set)
 
-def _handle(
-    client: Any, session_id: str, event: Any, approve: Callable[[Any], bool], log: Callable[[str], None]
-) -> None:
-    """Answer a paused tool call, or log what the session reports."""
-    if event.type in TOOL_USE_EVENTS and event.evaluated_permission == "ask":
-        result = "allow" if approve(event) else "deny"
-        log(f"Tool call {event.name} paused for approval: {result}")
-        client.beta.sessions.events.send(
-            session_id, events=[{"type": "user.tool_confirmation", "tool_use_id": event.id, "result": result}]
-        )
-    elif event.type == "agent.message":
-        for block in event.content:
-            if block.type == "text":
-                log(block.text)
-    elif event.type == "span.outcome_evaluation_end":
-        log(f"Grader, iteration {event.iteration}: {event.result}. {event.explanation}")
-    elif event.type == "session.error":
-        log(f"Session error: {event.error.message}")
-    elif event.type == "session.status_idle" and event.stop_details:
-        log(f"Stopped early: {event.stop_details.type}")
+    def follow(self, events: Iterable[Any]) -> bool:
+        """Handle each event once (history and stream overlap) and return True when the turn is over."""
+        for event in events:
+            if event.id not in self.seen:
+                self.seen.add(event.id)
+                self.handle(event)
+                if turn_over(event):
+                    return True
+        return False
+
+    def handle(self, event: Any) -> None:
+        """Answer a paused tool call, or log what the session reports."""
+        if event.type in TOOL_USE_EVENTS and event.evaluated_permission == "ask":
+            result = "allow" if self.approve(event) else "deny"
+            self.log(f"Tool call {event.name} paused for approval: {result}")
+            confirmation = {"type": "user.tool_confirmation", "tool_use_id": event.id, "result": result}
+            self.client.beta.sessions.events.send(self.session_id, events=[confirmation])
+        elif event.type == "agent.message":
+            for block in event.content:
+                if block.type == "text":
+                    self.log(block.text)
+        elif event.type == "span.outcome_evaluation_end":
+            self.log(f"Grader, iteration {event.iteration}: {event.result}. {event.explanation}")
+        elif event.type == "session.error":
+            self.log(f"Session error: {event.error.message}")
+        elif event.type == "session.status_idle" and event.stop_details:
+            self.log(f"Stopped early: {event.stop_details.type}")
 
 
 def _save_outputs(
